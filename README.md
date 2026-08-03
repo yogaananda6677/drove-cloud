@@ -1,29 +1,64 @@
-# Drove Cloud
+<p align="center">
+  <img src="public/drove-icon.png" width="112" alt="Drove Cloud logo" />
+</p>
 
-Aplikasi desktop Linux berbasis **Tauri 2 + Vue 3 + Rust** untuk melakukan backup satu arah:
+<h1 align="center">Drove Cloud</h1>
+
+<p align="center">
+  Cloud file manager desktop untuk Linux dengan sinkronisasi otomatis ke Google Drive.
+</p>
+
+<p align="center">
+  <strong>Tauri 2</strong> · <strong>Rust</strong> · <strong>Vue 3</strong> · <strong>Google Drive API</strong>
+</p>
+
+## Tentang Drove Cloud
+
+Drove Cloud adalah aplikasi desktop open-source untuk mencadangkan folder Linux ke Google Drive dan mengelola file cloud dari satu antarmuka. Aplikasi memantau perubahan pada folder pilihan, mempertahankan struktur subfolder, dan mengunggah file baru atau yang berubah ke folder `Drove Cloud`.
 
 ```text
-Folder Linux → Google Drive/Drove Cloud
+Folder lokal Linux → Drove Cloud → Google Drive
 ```
 
-Drove Cloud mengunggah file baru dan memperbarui file yang berubah. Aplikasi tidak menghapus file lokal dan pada versi awal tidak mengunduh perubahan dari Drive.
+Daftar file di aplikasi berasal dari metadata Google Drive. Isi file cloud hanya diunduh ketika pengguna memilih **Restore ke lokal**.
 
-## Fitur MVP
+## Fitur
 
-- Login Google OAuth Desktop melalui browser
-- PKCE dan callback loopback `127.0.0.1`
-- Pilih folder lokal Linux
-- Membuat folder `Drove Cloud` otomatis di Google Drive
-- Scan rekursif seluruh subfolder
-- Upload baru dan update file yang berubah
-- Resumable upload Google Drive
-- Sinkronisasi manual dan otomatis setiap 30 detik
-- Menyimpan indeks sinkronisasi lokal
-- Build Linux `.deb` dan `.AppImage`
+- Google OAuth Desktop dengan PKCE dan callback loopback `127.0.0.1`.
+- Cloud file manager dengan navigasi folder, breadcrumb, pencarian, sorting, serta tampilan list/grid.
+- Sinkronisasi manual dan otomatis dengan interval yang dapat diatur.
+- Struktur subfolder lokal dipertahankan sebagai folder Google Drive.
+- Progress sinkronisasi: file aktif, urutan file, total file, dan persentase.
+- Informasi kapasitas dan penggunaan storage Google Drive.
+- Restore file Drive ke lokasi lokal pilihan.
+- Ekspor Google Docs, Sheets, dan Slides menjadi DOCX, XLSX, dan PPTX saat restore.
+- Rename file dan folder langsung dari cloud file manager.
+- **Bebaskan ruang lokal** untuk menghapus salinan lokal yang sudah diverifikasi aman di Drive.
+- Riwayat aktivitas upload, restore, dan error.
+- Paket production Linux `.deb` dan `.AppImage`.
 
-> Catatan MVP: struktur subfolder lokal dipertahankan sebagai bagian dari nama file Drive, misalnya `Kuliah/tugas.pdf`. Folder Drive bertingkat dapat ditambahkan pada versi berikutnya.
+## Keamanan fitur “Bebaskan ruang lokal”
 
-## 1. Persiapan Ubuntu
+Pembersihan lokal bersifat manual, terpisah dari proses upload, dan selalu membutuhkan konfirmasi. Sebelum menghapus file, Drove Cloud memastikan:
+
+1. file memiliki catatan upload yang berhasil;
+2. ukuran serta waktu modifikasi lokal belum berubah sejak upload;
+3. file remote masih tersedia dan tidak berada di sampah;
+4. ukuran file lokal sama dengan ukuran file Google Drive.
+
+File yang gagal pada salah satu pemeriksaan akan dilewati. Setelah dibersihkan, metadata tetap terlihat di aplikasi dan file dapat dikembalikan menggunakan **Restore ke lokal**.
+
+> Fitur ini bukan placeholder filesystem transparan seperti FUSE atau OneDrive Files On-Demand. Setelah dibersihkan, file benar-benar tidak berada di disk sampai dilakukan restore.
+
+## Persyaratan
+
+- Linux x86_64. Pengembangan utama dilakukan pada Ubuntu.
+- Node.js 20 atau lebih baru.
+- Rust stable.
+- Project Google Cloud dengan Google Drive API aktif.
+- OAuth Client bertipe **Desktop app**.
+
+Dependensi build Ubuntu:
 
 ```bash
 sudo apt update
@@ -39,91 +74,126 @@ sudo apt install -y \
   librsvg2-dev
 ```
 
-Install Node.js dan Rust bila belum ada:
+## Konfigurasi Google Drive
 
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source "$HOME/.cargo/env"
-node --version
-rustc --version
-```
+1. Buat atau pilih project di [Google Cloud Console](https://console.cloud.google.com/).
+2. Aktifkan **Google Drive API**.
+3. Konfigurasikan **OAuth consent screen**.
+4. Tambahkan akun sebagai **Test user** jika aplikasi masih berstatus Testing.
+5. Buat OAuth Client ID dengan application type **Desktop app**.
+6. Unduh credential JSON.
+7. Masukkan `client_id` dan `client_secret` melalui Settings Drove Cloud.
 
-Disarankan Node.js 20+.
-
-## 2. Membuat OAuth Client ID Google
-
-1. Buka Google Cloud Console.
-2. Buat atau pilih project.
-3. Aktifkan **Google Drive API**.
-4. Konfigurasi **OAuth consent screen**.
-5. Tambahkan emailmu sebagai **Test user** jika aplikasi masih Testing.
-6. Buka **Credentials → Create credentials → OAuth client ID**.
-7. Pilih application type **Desktop app**.
-8. Unduh file JSON credential, lalu salin `client_id` dan `client_secret` ke Drove Cloud.
-
-Tidak perlu menambahkan redirect URI secara manual untuk tipe Desktop App. Drove Cloud menggunakan callback loopback lokal dengan port dinamis.
-
-Scope aplikasi:
+Scope yang digunakan:
 
 ```text
 https://www.googleapis.com/auth/drive.file
 https://www.googleapis.com/auth/userinfo.email
 ```
 
-`drive.file` membatasi akses ke file dan folder yang dibuat/dibuka oleh Drove Cloud.
+Scope `drive.file` membatasi akses aplikasi pada file yang dibuat atau dibuka melalui Drove Cloud. Panduan lebih lengkap tersedia di [docs/GOOGLE_DRIVE_SETUP.md](docs/GOOGLE_DRIVE_SETUP.md).
 
-## 3. Menjalankan
+## Menjalankan dari source
 
 ```bash
+git clone https://github.com/yogaananda6677/drove-cloud.git
 cd drove-cloud
 npm install
 npm run tauri dev
 ```
 
-Di aplikasi:
+## Build production
 
-1. Tempel OAuth Client ID dan Client Secret dari credential Desktop app.
-2. Klik **Hubungkan akun**.
-3. Login di browser.
-4. Pilih folder lokal.
-5. Klik **Sinkronkan sekarang** atau aktifkan sinkronisasi otomatis.
-
-## 4. Build Linux
+Build seluruh bundle Linux:
 
 ```bash
 npm run tauri build
 ```
 
-Hasil build biasanya berada di:
+Build `.deb` saja:
+
+```bash
+npm run tauri build -- --bundles deb
+```
+
+Hasil build berada di:
 
 ```text
 src-tauri/target/release/bundle/deb/
 src-tauri/target/release/bundle/appimage/
 ```
 
-## Penyimpanan data lokal
+Instal paket `.deb`:
 
-Konfigurasi, token, dan indeks disimpan di direktori data aplikasi Linux, biasanya:
+```bash
+sudo apt install "./src-tauri/target/release/bundle/deb/Drove Cloud_VERSION_amd64.deb"
+```
+
+## Arsitektur singkat
+
+```text
+Vue UI
+  │ Tauri commands & events
+  ▼
+Rust backend
+  ├── OAuth 2.0 + PKCE
+  ├── scanner dan sync worker
+  ├── indeks sinkronisasi lokal
+  ├── Google Drive upload/list/export
+  └── verifikasi cleanup lokal
+         │
+         ▼
+   Google Drive API
+```
+
+File penting:
+
+```text
+src/App.vue                         Cloud file manager UI
+src/style.css                       Desktop visual system
+src-tauri/src/lib.rs                OAuth, Drive API, sync, restore, cleanup
+src-tauri/tauri.conf.json           Konfigurasi build dan bundle
+docs/GOOGLE_DRIVE_SETUP.md          Panduan koneksi Google Drive
+```
+
+## Data lokal dan privasi
+
+Data runtime biasanya tersimpan di:
 
 ```text
 ~/.local/share/id.drovecloud.desktop/
 ```
 
-Untuk versi produksi publik, token sebaiknya dipindahkan ke Linux Secret Service/keyring. Versi MVP menyimpannya sebagai JSON lokal dengan permission direktori milik pengguna.
+Direktori tersebut berisi konfigurasi, indeks sinkronisasi, serta token OAuth. Data runtime, credential pengguna, `node_modules`, dan hasil build tidak dimasukkan ke repository.
 
-## Batasan versi awal
+> Implementasi saat ini menyimpan token dan Client Secret sebagai JSON lokal milik pengguna. Untuk lingkungan dengan kebutuhan keamanan tinggi, integrasi Linux Secret Service/keyring masih direkomendasikan.
 
-- Sinkronisasi satu arah saja: Linux ke Drive.
-- Tidak menghapus file Drive ketika file lokal dihapus.
-- Perubahan nama file lokal akan dianggap file baru.
-- File dibaca penuh ke memori ketika upload; untuk file sangat besar, worker chunk streaming perlu ditambahkan.
-- Subfolder lokal belum dibuat sebagai folder bertingkat di Drive.
-- Belum ada tray icon dan autostart saat login Linux.
+## Batasan saat ini
 
-## Struktur penting
+- Sinkronisasi utama bersifat satu arah dari folder lokal menuju Google Drive.
+- Menghapus file lokal tidak menghapus file Drive.
+- Rename pada Drive dapat kembali mengikuti nama lokal ketika file sumber diubah dan di-upload ulang.
+- Progress upload dihitung berdasarkan jumlah file, belum berdasarkan byte jaringan per file.
+- File dibaca penuh ke memori ketika upload; chunk streaming untuk file sangat besar belum tersedia.
+- Belum tersedia tray icon, autostart, conflict resolution dua arah, atau placeholder filesystem transparan.
 
-```text
-src/App.vue               UI Vue
-src-tauri/src/lib.rs      OAuth, Drive API, scanner, worker
-src-tauri/tauri.conf.json konfigurasi desktop/build
-```
+## Kontribusi
+
+Kontribusi sangat terbuka.
+
+1. Fork repository ini.
+2. Buat branch fitur: `git checkout -b feature/nama-fitur`.
+3. Jalankan pemeriksaan sebelum commit:
+
+   ```bash
+   npm run build
+   cd src-tauri && cargo check
+   ```
+
+4. Commit perubahan dan buka pull request dengan penjelasan tujuan serta cara pengujian.
+
+Jangan memasukkan OAuth Client Secret, access token, refresh token, file credential JSON, atau data pribadi ke issue maupun pull request.
+
+## Lisensi
+
+Drove Cloud dirilis sebagai perangkat lunak open-source di bawah [MIT License](LICENSE).

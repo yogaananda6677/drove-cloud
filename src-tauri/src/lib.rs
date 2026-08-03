@@ -91,6 +91,9 @@ struct SyncEvent {
     kind: String,
     path: Option<String>,
     message: String,
+    current: Option<usize>,
+    total: Option<usize>,
+    percent: Option<u8>,
 }
 
 fn config_path(state: &RuntimeState) -> PathBuf { state.data_dir.join("config.json") }
@@ -110,7 +113,15 @@ fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 }
 
 fn emit(app: &AppHandle, kind: &str, path: Option<String>, message: impl Into<String>) {
-    let _ = app.emit("sync-event", SyncEvent { kind: kind.into(), path, message: message.into() });
+    let _ = app.emit("sync-event", SyncEvent {
+        kind: kind.into(), path, message: message.into(), current: None, total: None, percent: None,
+    });
+}
+
+fn emit_progress(app: &AppHandle, path: Option<String>, current: usize, total: usize, percent: u8, message: impl Into<String>) {
+    let _ = app.emit("sync-event", SyncEvent {
+        kind: "progress".into(), path, message: message.into(), current: Some(current), total: Some(total), percent: Some(percent.min(100)),
+    });
 }
 
 #[tauri::command]
@@ -336,6 +347,20 @@ struct DriveOverview {
     files: Vec<DriveItem>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CleanupReport {
+    removed_files: usize,
+    skipped_files: usize,
+    freed_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct RemoteFileState {
+    size: Option<String>,
+    trashed: Option<bool>,
+}
+
 async fn google_error(response: reqwest::Response, context: &str) -> AppError {
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
@@ -396,6 +421,131 @@ async fn get_drive_overview(state: State<'_, RuntimeState>, folder_id: Option<St
         trash_usage: about.storage_quota.usage_in_drive_trash,
         files: list.files,
     })
+}
+
+#[tauri::command]
+async fn restore_drive_file(
+    state: State<'_, RuntimeState>,
+    file_id: String,
+    mime_type: String,
+    destination_path: String,
+) -> std::result::Result<(), String> {
+    let client = Client::new();
+    let token = valid_access_token(&state, &client).await.map_err(|e| e.to_string())?;
+    let google_export = match mime_type.as_str() {
+        "application/vnd.google-apps.document" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "application/vnd.google-apps.spreadsheet" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "application/vnd.google-apps.presentation" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "application/vnd.google-apps.drawing" => Some("image/png"),
+        _ => None,
+    };
+    let mut request = if let Some(export_mime) = google_export {
+        client
+            .get(format!("https://www.googleapis.com/drive/v3/files/{file_id}/export"))
+            .query(&[("mimeType", export_mime)])
+    } else {
+        client
+            .get(format!("https://www.googleapis.com/drive/v3/files/{file_id}"))
+            .query(&[("alt", "media")])
+    };
+    request = request.bearer_auth(&token);
+    let response = request.send().await.map_err(|e| format!("Gagal mengunduh file: {e}"))?;
+    if !response.status().is_success() {
+        return Err(google_error(response, "Restore file gagal").await.to_string());
+    }
+    let bytes = response.bytes().await.map_err(|e| format!("Gagal membaca file dari Drive: {e}"))?;
+    let destination = PathBuf::from(destination_path);
+    if let Some(parent) = destination.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| format!("Gagal membuat folder tujuan: {e}"))?;
+    }
+    tokio::fs::write(&destination, bytes).await.map_err(|e| format!("Gagal menyimpan file restore: {e}"))
+}
+
+#[tauri::command]
+async fn rename_drive_item(
+    state: State<'_, RuntimeState>,
+    file_id: String,
+    new_name: String,
+) -> std::result::Result<(), String> {
+    let name = new_name.trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return Err("Nama file atau folder tidak valid.".into());
+    }
+    let client = Client::new();
+    let token = valid_access_token(&state, &client).await.map_err(|e| e.to_string())?;
+    let response = client
+        .patch(format!("https://www.googleapis.com/drive/v3/files/{file_id}?fields=id"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "name": name }))
+        .send()
+        .await
+        .map_err(|e| format!("Gagal mengganti nama: {e}"))?;
+    if !response.status().is_success() {
+        return Err(google_error(response, "Gagal mengganti nama file atau folder").await.to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn clean_local_files(state: State<'_, RuntimeState>) -> std::result::Result<CleanupReport, String> {
+    let _guard = state.sync_lock.lock().await;
+    let config: AppConfig = load_json(&config_path(&state));
+    let root = PathBuf::from(config.local_folder.ok_or("Folder lokal belum dipilih.")?);
+    let canonical_root = root.canonicalize().map_err(|e| format!("Folder lokal tidak dapat dibuka: {e}"))?;
+    let index: SyncIndex = load_json(&index_path(&state));
+    let client = Client::new();
+    let token = valid_access_token(&state, &client).await.map_err(|e| e.to_string())?;
+    let mut report = CleanupReport { removed_files: 0, skipped_files: 0, freed_bytes: 0 };
+
+    for (relative, record) in index.files {
+        let relative_path = Path::new(&relative);
+        if relative_path.components().any(|part| !matches!(part, std::path::Component::Normal(_))) {
+            report.skipped_files += 1;
+            continue;
+        }
+        let local_path = canonical_root.join(relative_path);
+        if !local_path.exists() { continue; }
+        let canonical_file = match local_path.canonicalize() {
+            Ok(path) if path.starts_with(&canonical_root) => path,
+            _ => { report.skipped_files += 1; continue; }
+        };
+        let (size, modified_unix) = match file_metadata(&canonical_file) {
+            Ok(metadata) => metadata,
+            Err(_) => { report.skipped_files += 1; continue; }
+        };
+        if size != record.size || modified_unix != record.modified_unix {
+            report.skipped_files += 1;
+            continue;
+        }
+        let response = match client
+            .get(format!("https://www.googleapis.com/drive/v3/files/{}", record.drive_file_id))
+            .bearer_auth(&token)
+            .query(&[("fields", "size,trashed")])
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => { report.skipped_files += 1; continue; }
+        };
+        if !response.status().is_success() {
+            report.skipped_files += 1;
+            continue;
+        }
+        let remote: RemoteFileState = match response.json().await {
+            Ok(remote) => remote,
+            Err(_) => { report.skipped_files += 1; continue; }
+        };
+        let remote_size = remote.size.as_deref().and_then(|value| value.parse::<u64>().ok());
+        if remote.trashed.unwrap_or(false) || remote_size != Some(size) {
+            report.skipped_files += 1;
+            continue;
+        }
+        match tokio::fs::remove_file(&canonical_file).await {
+            Ok(()) => { report.removed_files += 1; report.freed_bytes += size; }
+            Err(_) => report.skipped_files += 1,
+        }
+    }
+    Ok(report)
 }
 
 async fn ensure_drive_folder(state: &RuntimeState, client: &Client, token: &str) -> Result<String> {
@@ -510,8 +660,7 @@ async fn run_sync(app: &AppHandle, state: &RuntimeState) -> Result<()> {
     let drive_folder = ensure_drive_folder(state, &client, &token).await?;
     let mut folder_cache = HashMap::new();
     let mut index: SyncIndex = load_json(&index_path(state));
-    let mut uploaded_count = 0usize;
-
+    let mut pending = Vec::new();
     for entry in WalkDir::new(&root).follow_links(false).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
         let path = entry.path();
         let relative = path.strip_prefix(&root).map_err(|e| AppError::Message(e.to_string()))?.to_string_lossy().replace('\\', "/");
@@ -519,19 +668,37 @@ async fn run_sync(app: &AppHandle, state: &RuntimeState) -> Result<()> {
         let (size, modified_unix) = file_metadata(path)?;
         let old = index.files.get(&relative).cloned();
         if old.as_ref().is_some_and(|r| r.size == size && r.modified_unix == modified_unix) { continue; }
-        emit(app, "uploading", Some(relative.clone()), format!("Mengunggah {}", entry.file_name().to_string_lossy()));
+        pending.push((path.to_path_buf(), relative, size, modified_unix, old));
+    }
+
+    let total = pending.len();
+    if total == 0 {
+        emit_progress(app, None, 0, 0, 100, "Semua file sudah terbaru");
+        emit(app, "finished", None, "Semua file sudah terbaru");
+        return Ok(());
+    }
+
+    let mut uploaded_count = 0usize;
+    for (position, (path, relative, size, modified_unix, old)) in pending.into_iter().enumerate() {
+        let file_number = position + 1;
+        let percent_before = ((position * 100) / total) as u8;
+        let display_name = path.file_name().and_then(|name| name.to_str()).unwrap_or(&relative);
+        emit_progress(app, Some(relative.clone()), file_number, total, percent_before, format!("Mengunggah {display_name}"));
+        emit(app, "uploading", Some(relative.clone()), format!("File {file_number} dari {total}: {display_name}"));
         let relative_path = Path::new(&relative);
         let parent_id = ensure_folder_path(&client, &token, &drive_folder, relative_path.parent(), &mut folder_cache).await?;
-        let file_name = entry.file_name().to_string_lossy();
-        match upload_file(&client, &token, path, &file_name, &parent_id, old.as_ref().map(|r| r.drive_file_id.as_str())).await {
+        let file_name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_else(|| relative.as_str().into());
+        match upload_file(&client, &token, &path, &file_name, &parent_id, old.as_ref().map(|r| r.drive_file_id.as_str())).await {
             Ok(id) => {
                 index.files.insert(relative.clone(), FileRecord { drive_file_id: id, size, modified_unix });
                 save_json(&index_path(state), &index)?;
                 uploaded_count += 1;
-                emit(app, "uploaded", Some(relative), "Upload berhasil");
+                emit(app, "uploaded", Some(relative.clone()), "Upload berhasil");
             }
-            Err(e) => emit(app, "failed", Some(relative), format!("Upload gagal: {e}")),
+            Err(e) => emit(app, "failed", Some(relative.clone()), format!("Upload gagal: {e}")),
         }
+        let percent_after = ((file_number * 100) / total) as u8;
+        emit_progress(app, Some(relative), file_number, total, percent_after, format!("{file_number} dari {total} file diproses"));
     }
     emit(app, "finished", None, if uploaded_count == 0 { "Semua file sudah terbaru".into() } else { format!("Sinkronisasi selesai: {uploaded_count} file diunggah") });
     Ok(())
@@ -586,7 +753,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_status, get_drive_overview, save_config, google_login, google_logout, sync_now, start_sync_worker, stop_sync_worker])
+        .invoke_handler(tauri::generate_handler![get_status, get_drive_overview, restore_drive_file, rename_drive_item, clean_local_files, save_config, google_login, google_logout, sync_now, start_sync_worker, stop_sync_worker])
         .run(tauri::generate_context!())
         .expect("error while running Drove Cloud");
 }
