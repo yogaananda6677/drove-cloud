@@ -1,6 +1,6 @@
 [package]
 name = "drove-cloud"
-version = "0.1.0"
+version = "0.3.1"
 description = "One-way Linux folder backup to Google Drive"
 authors = ["Yoga"]
 edition = "2021"
